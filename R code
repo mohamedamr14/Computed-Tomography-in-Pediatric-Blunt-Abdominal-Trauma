@@ -1,0 +1,329 @@
+str(blunt)
+install.packages("rstanarm")
+library(rstanarm)
+
+any_injury_model <- stan_glmer(
+  cbind(total_injuries, n - total_injuries) ~ 1 + (1 | study_id),
+  data = blunt,
+  family = binomial(link = "logit"),
+  prior_intercept = normal(0, 2.5),
+  chains = 4, iter = 4000, seed = 123
+)
+
+# View summary
+summary(any_injury_model)
+
+# Extract posterior draws
+post <- as.matrix(any_injury_model)
+
+# Fixed intercept is the first column
+fixed_intercept <- post[, "(Intercept)"]
+
+# Study random effects: columns starting with "b[(Intercept) study_id:"
+study_cols <- grep("^b\\[\\(Intercept\\) study_id:", colnames(post))
+study_names <- gsub("b\\[\\(Intercept\\) study_id:(.*)\\]", "\\1", colnames(post)[study_cols])
+
+# Compute median logit for each study (fixed + random)
+study_medians_logit <- sapply(study_cols, function(i) median(fixed_intercept + post[, i]))
+
+# Transform to probability
+logit_to_prob <- function(x) exp(x)/(1+exp(x))
+study_medians_prob <- logit_to_prob(study_medians_logit)
+
+# Create plot dataframe
+plot_data <- data.frame(
+  study = study_names,
+  median_prob = study_medians_prob
+)
+plot_data
+# Simple forest plot
+ggplot(plot_data, aes(x = reorder(study, median_prob), y = median_prob)) +
+  geom_point(size = 3, color = "steelblue") +
+  coord_flip() +
+  labs(
+    x = "Study",
+    y = "Estimated Prevalence of Any Intra-Abdominal Injury",
+    title = "Study-Specific Posterior Estimates (Bayesian)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+# 1. Compute 2.5%, 50%, 97.5% quantiles per study (logit scale)
+study_qnts_logit <- sapply(study_cols, function(i) {
+  quantile(fixed_intercept + post[, i], probs = c(0.025, 0.5, 0.975))
+})
+
+# 2. Transform logit → probability
+logit_to_prob <- function(x) exp(x)/(1+exp(x))
+study_qnts_prob <- apply(study_qnts_logit, 2, logit_to_prob)
+
+# 3. Create plot dataframe
+plot_data <- data.frame(
+  study = study_names,
+  lower = study_qnts_prob[1, ],
+  median = study_qnts_prob[2, ],
+  upper = study_qnts_prob[3, ]
+)
+
+ggplot(plot_data, aes(y = reorder(study, median), x = median)) +
+  geom_point(size = 3, color = "steelblue") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2, color = "steelblue") +
+  coord_flip() +
+  labs(
+    y = "Study",
+    x = "Intra-Abdominal Injury Estimated Prevalence",
+    title = "Study-Specific Posterior Estimates with 95% Credible Intervals (Bayesian)"
+  ) +
+  theme_minimal(base_size = 14) +
+theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+# reshape organ counts to long format
+blunt_long <- blunt %>%
+  select(study_id, n, liver, kidney, spleen, pancreas, adrenal, bowel) %>%
+  pivot_longer(
+    cols = liver:bowel,
+    names_to = "organ",
+    values_to = "events"
+  ) %>%
+  filter(!is.na(events))  # drop rows where organ not reported
+
+head(blunt_long)
+# ensure brms uses cmdstanr backend
+options(brms.backend = "cmdstanr")
+
+organ_model <- brm(
+  events | trials(n) ~ 0 + organ + (1 | study_id),
+  data = blunt_long,
+  family = binomial(),
+  prior = c(
+    prior(normal(0, 2.5), class = "b"),
+    prior(exponential(1), class = "sd")
+  ),
+  chains = 4, cores = 4, iter = 4000, seed = 123,
+  control = list(adapt_delta = 0.95)
+)
+
+summary(organ_model)
+library(posterior)
+
+# extract draws as a matrix
+post <- as_draws_df(organ_model)
+
+# keep only the organ fixed effects (coefficients start with "b_organ")
+post_organs <- post[, grep("^b_organ", colnames(post)), drop = FALSE]
+
+
+# apply logistic transform
+post_prob <- plogis(as.matrix(post_organs))
+colnames(post_prob) <- gsub("^b_organ", "", colnames(post_organs))
+
+
+summary_probs <- apply(post_prob, 2, function(x) {
+  c(
+    mean   = mean(x),
+    median = median(x),
+    l95    = quantile(x, 0.025),
+    u95    = quantile(x, 0.975)
+  )
+}) %>% t() %>% as.data.frame()
+library(cmdstanr)
+summary_probs
+# 1) Posterior predictive check
+pp_check(organ_model)          # visually compare observed vs predicted counts
+
+# 2) HMC diagnostics (divergent transitions, tree depth)
+diagnostic_posterior(organ_model)  # brms helper; watch for divergences
+
+# 3) Extract NUTS params to count divergences
+nuts <- nuts_params(organ_model)
+# inspect divergences across chains
+sapply(nuts, function(x) sum(x$divergent__))
+
+# 4) If divergences appear, re-run with safer control:
+organ_model2 <- update(organ_model,
+                       control = list(adapt_delta = 0.99, max_treedepth = 15),
+                       refresh = 0)
+# 5) LOO for model comparison (if desired)
+loo_organ <- loo(organ_model, reloo = TRUE)  # may warn if small data; optional
+summary(loo_organ)
+summary(organ_model)
+summary(organ_model2)
+draws_df <- as_draws_df(organ_model2)       # or organ_model if that is now final
+org_cols <- grep("^b_organ", names(draws_df), value = TRUE)
+# convert each column of logits to probs
+post_prob_mat <- plogis(as.matrix(draws_df[, org_cols]))
+colnames(post_prob_mat) <- gsub("^b_organ", "", org_cols)
+
+# summarize
+summary_probs2 <- apply(post_prob_mat, 2, function(x) {
+  c(mean = mean(x), median = median(x),
+    l95 = quantile(x, 0.025), u95 = quantile(x, 0.975))
+})
+round(t(summary_probs2) * 100, 1)
+#sep
+threshold <- 0.10  # 10%
+prob_above_10 <- colMeans(post_prob_mat > threshold)   # vector per organ
+round(prob_above_10 * 100, 1)  # percent chance each organ > 10%
+#sep
+loo_organ <- loo(organ_model2, reloo = TRUE)   # you already ran; to inspect:
+print(loo_organ)
+plot(loo_organ)    # to visualize problematic points, if any
+# check Pareto k values:
+pareto_k <- loo::pareto_k_values(loo_organ)
+table(cut(pareto_k, breaks = c(-Inf, 0.5, 0.7, 1, Inf),
+          labels = c("good","ok","bad","very_bad")))
+# Mortality
+mort_model <- brm(
+  mortality | trials(n) ~ 1 + (1 | study_id),
+  data = blunt,
+  family = binomial(),
+  prior = c(prior(normal(0,2.5), class="Intercept"), prior(exponential(1), class="sd")),
+  chains = 4, iter = 4000, control = list(adapt_delta = 0.99)
+)
+
+# Intervention
+int_model <- brm(
+  intervention | trials(n) ~ 1 + (1 | study_id),
+  data = blunt,
+  family = binomial(),
+  prior = c(prior(normal(0,2.5), class="Intercept"), prior(exponential(1), class="sd")),
+  chains = 4, iter = 4000, control = list(adapt_delta = 0.99)
+)
+
+# extract pooled estimates:
+get_pooled <- function(fit) {
+  draws <- as_draws_df(fit)[,"b_Intercept"]
+  probs <- plogis(as.numeric(draws))
+  c(median = median(probs), l95 = quantile(probs,0.025), u95 = quantile(probs,0.975))
+}
+round(get_pooled(mort_model)*100,1)
+round(get_pooled(int_model)*100,1)
+#sep 
+
+# Extract posterior draws for logit intercepts + study effects
+inter_draws <- as_draws_df(int_model)
+mort_draws <- as_draws_df(mort_model)
+
+# Back-transform to probabilities
+inter_prob <- plogis(inter_draws$b_Intercept)
+mort_prob  <- plogis(mort_draws$b_Intercept)
+
+# Summarize
+summary_df <- data.frame(
+  Outcome = rep(c("Intervention","Mortality"), each=1),
+  Median  = c(median(inter_prob), median(mort_prob)),
+  LCI     = c(quantile(inter_prob, 0.025), quantile(mort_prob, 0.025)),
+  UCI     = c(quantile(inter_prob, 0.975), quantile(mort_prob, 0.975))
+)
+
+# Plot
+ggplot(summary_df, aes(x=Outcome, y=Median)) +
+  geom_point(size=3) +
+  geom_errorbar(aes(ymin=LCI, ymax=UCI), width=0.2) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
+  labs(y="Posterior Probability (%)", x="Outcome",
+       title="Comparison of Posterior Probabilities for Intervention and Mortality") +
+  theme_minimal(base_size = 14)
+
+
+library(brms)
+
+# Combined Bayesian meta-regression for age and male proportion
+meta_reg_model <- brm(
+  formula = any_injury | trials(n) ~ age + m_p + (1 | study_id),
+  data = blunt,
+  family = binomial(link = "logit"),
+  prior = c(
+    set_prior("normal(0, 1)", class = "b"),       # weakly informative priors for covariates
+    set_prior("normal(0, 1)", class = "Intercept"),
+    set_prior("exponential(1)", class = "sd")     # study-level random effect
+  ),
+  chains = 4, iter = 4000, warmup = 2000, seed = 123
+)
+ 
+# Convert to draws_df
+posterior <- as_draws_df(meta_reg_model)
+
+# Select only numeric columns starting with "b_" (the regression coefficients)
+coef_cols <- grep("^b_", names(posterior), value = TRUE)
+
+posterior_probs <- plogis(as.matrix(posterior[, coef_cols]))
+
+# Summarize
+summary_probs <- apply(posterior_probs, 2, function(x) {
+  c(mean = mean(x), median = median(x),
+    l95 = quantile(x, 0.025), u95 = quantile(x, 0.975))
+})
+
+round(t(summary_probs) * 100, 1)
+library(ggplot2)
+
+# Ensure numeric columns
+summary_probs_df <- summary_probs_df %>%
+  mutate(across(c(Mean, Median, `95% CrI Lower`, `95% CrI Upper`), as.numeric))
+
+# Plot
+ggplot(summary_probs_df, aes(x = Parameter, y = Median)) +
+  geom_point(size = 4, color = "steelblue") +
+  geom_errorbar(aes(ymin = `95% CrI Lower`, ymax = `95% CrI Upper`), width = 0.2, color = "darkblue", size = 1) +
+  scale_y_continuous(limits = c(0, 1), expand = c(0,0)) +
+  labs(
+    y = "Posterior Probability (%)",
+    x = "Parameter",
+    title = "Posterior Estimates from Bayesian Meta-Regression"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold")
+  )
+library(ggplot2)
+
+# Convert all columns to numeric (just in case)
+summary_probs_df <- summary_probs_df %>%
+  mutate(across(c(Mean, Median, `95% CrI Lower`, `95% CrI Upper`), as.numeric))
+
+# Reorder parameters by median probability for clarity
+summary_probs_df$Parameter <- factor(summary_probs_df$Parameter, 
+                                     levels = summary_probs_df$Parameter[order(summary_probs_df$Median)])
+
+# Plot
+ggplot(summary_probs_df, aes(x = Parameter, y = Median)) +
+  geom_point(size = 4, color = "#1f78b4") +
+  geom_errorbar(aes(ymin = `95% CrI Lower`, ymax = `95% CrI Upper`), 
+                width = 0.2, color = "#1f78b4", size = 1) +
+  scale_y_continuous(limits = c(0, 100), expand = c(0.02,0)) +
+  labs(
+    y = "Posterior Probability (%)",
+    x = "Parameter",
+    title = "Posterior Estimates from Bayesian Meta-Regression"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, face = "bold"),
+    axis.title = element_text(face = "bold"),
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+library(meta)
+m <- metaprop(total_injuries, n, studlab=study_id, data=blunt, sm="PLOGIT")
+funnel(m)
+summary(m)
+
+head(blunt)
+blunt$ISS_group <- cut(
+  blunt$ISS,
+  breaks = c(-Inf, 8, 15, Inf),
+  labels = c("Mild", "Moderate", "Severe")
+)
+meta_subgroup_model <- brm(
+  formula = any_injury | trials(n) ~ ISS_group + (1 | study_id),
+  data = blunt,  
+  family = binomial(link = "logit"),
+  prior = c(
+    prior(normal(0, 2.5), class = "b"),
+    prior(cauchy(0, 2), class = "sd")
+  ),
+  iter = 4000, warmup = 1000, chains = 4,
+  control = list(adapt_delta = 0.95, max_treedepth = 15)
+)
